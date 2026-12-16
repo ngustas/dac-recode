@@ -74,6 +74,12 @@ If a local `cisco-security-keys.json` sits next to the script, optical mode rebu
 
 The keys are proprietary and are not included here; the file is gitignored. Before rewriting any target the script reproduces the donor's own block byte for byte as a self-test and aborts if it cannot, so a wrong or missing key never writes a bad signature. Without the file the donor's block is copied verbatim and the mismatch warning remains.
 
+A module already recoded away from its original vendor no longer matches a stored password by its live part number, so auto-authentication finds nothing. Pass `--auth-pn` with the module's **original** part number to look up the password anyway:
+
+```sh
+sudo python3 dac-recode.py --optical --source cisco-donor.bin --target nic6 --auth-pn BN-CKM-SP-SR --write auto
+```
+
 ### Recovering a half-written module
 
 If a write is interrupted, the module is left with an invalid checksum and the normal commands refuse to read it (`Invalid optical checksum`). Each write saves the pre-write image under `/root/dac-repair-*/original.bin`. Restore it with `--restore`, which skips the profile build, rewrites only allowlisted fields with the checksum last, and re-authenticates from the image's own identity (so a scrambled part-number field still unlocks):

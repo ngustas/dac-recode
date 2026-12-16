@@ -186,7 +186,13 @@ def optical(args):
     if ref == target or args.write is None:
         return
     require(serial_confirmed(args.write, ref[68:84]), "Current serial mismatch")
-    flash(args.target, ref, target, vendor_password=args.vendor_password)
+    flash(
+        args.target,
+        ref,
+        target,
+        vendor_password=args.vendor_password,
+        auth_pn=args.auth_pn.encode("ascii") if args.auth_pn else None,
+    )
 
 
 def validate(data, label):
@@ -659,6 +665,12 @@ def main():
         help="Force a manual A2 123-126 password prompt, overriding auto-detection "
         "(optical writes only)",
     )
+    parser.add_argument(
+        "--auth-pn",
+        metavar="PART_NUMBER",
+        help="Look up the vendor password by this part number instead of the live "
+        "module's, to re-authenticate a module recoded away from its original PN",
+    )
     args = parser.parse_args()
     if args.vendor_password and not (
         (args.optical or args.restore) and args.target and args.write
@@ -666,6 +678,8 @@ def main():
         parser.error(
             "--vendor-password requires --optical/--restore, --target and --write"
         )
+    if args.auth_pn and not (args.optical and args.target):
+        parser.error("--auth-pn requires --optical and --target")
     if args.write is not None and not args.target:
         parser.error("--write requires --target")
     if args.restore:

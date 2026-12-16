@@ -279,6 +279,17 @@ def restore(args):
     ref = snapshot(args.target)
     require(len(ref) == len(image), "Module and image size differ")
     optics = len(image) == 512
+    if optics:
+        # Overlay only the allowlisted identity fields onto the live image, so
+        # volatile telemetry and other protected bytes stay as the module has
+        # them (flash rejects any non-allowlisted change), then fix the A0 sum.
+        planned = bytearray(ref)
+        for i in OPTICAL_ALLOWED:
+            planned[i] = image[i]
+        planned[63] = sum(planned[:63]) % 256
+        target = bytes(planned)
+    else:
+        target = image
     for label, data in (("Target", ref), ("Restore image", image)):
         print(
             label,
@@ -286,17 +297,8 @@ def restore(args):
             bytes(data[40:56]).strip(),
             bytes(data[68:84]).strip(),
         )
-    # Exclude volatile optical telemetry (bytes 352-382) from the comparison.
-    persistent = [
-        i
-        for i in range(len(image))
-        if ref[i] != image[i] and not (optics and 352 <= i < 383)
-    ]
-    print(len(persistent), "persistent bytes differ")
-    require(
-        not optics or all(i in OPTICAL_ALLOWED for i in persistent),
-        "Restore would change protected fields",
-    )
+    persistent = [i for i in range(len(target)) if ref[i] != target[i]]
+    print(len(persistent), "bytes will be written")
     if args.write is None:
         print("Preview only. No EEPROM write. Add --write auto to restore.")
         return
@@ -304,7 +306,7 @@ def restore(args):
     flash(
         args.target,
         ref,
-        image,
+        target,
         vendor_password=args.vendor_password,
         auth_pn=image[40:56],
     )

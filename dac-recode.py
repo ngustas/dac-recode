@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Copy one matching passive SFP DAC end and set its 1-16 character ASCII serial.
+"""Recode a passive DAC or apply a Cisco 10G-SR optical profile.
 Python 3.9+. Live reads use Linux ethtool. Writes require root on x86_64 Linux
 and a down, unused Intel 82599 (8086:10fb, ixgbe) port.
-Use matching cable types, lengths, speeds and end roles. The entire 256-byte
+For DACs use matching cable types, lengths, speeds and end roles. The entire 256-byte
 A0 image is copied, including date and proprietary IDs. Only the standard
 serial and checksums are rebuilt. Never swap modules during a write.
 
   python3 dac-recode.py --source enp4s0f0 --save-source donor.bin
   python3 dac-recode.py --source donor.bin --target enp4s0f1 --serial NEW-1
   sudo python3 dac-recode.py --source donor.bin --target enp4s0f1 --serial NEW-1 --write OLD-1
+  python3 dac-recode.py --optical --source enp4s0f1 --target enp4s0f0
   python3 dac-recode.py --source donor.bin --input old.bin --serial NEW-1 --output new.bin
 """
 
 import argparse
 import ctypes
+import getpass
 import hashlib
 import mmap
 import os
@@ -23,6 +25,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import warnings
 
 
 def require(ok, msg):
@@ -42,11 +45,84 @@ def interface(name):
     return pathlib.Path("/sys/class/net") / name
 
 
-def dump(name):
+def snapshot(name):
     interface(name)
     data = subprocess.check_output(["ethtool", "-m", name, "raw", "on"], timeout=10)
     require(len(data) in (256, 512), "Expected a complete SFP EEPROM dump")
-    return data[:256]
+    return data
+
+
+def dump(name):
+    return snapshot(name)[:256]
+
+
+# Absolute offsets: A0 followed by A2. Only copy two Cisco inventory
+# records from A2 user memory. Never write A2 diagnostics or controls.
+OPTICAL_FIELDS = ((3, 12), (20, 36), (40, 60), (96, 128), (384, 416), (448, 480))
+OPTICAL_ALLOWED = {63} | {i for a, b in OPTICAL_FIELDS for i in range(a, b)}
+
+
+def stable(image):
+    # Live telemetry, alarms and volatile registers vary between reads.
+    return image[:352] + image[383:]
+
+
+def optical_image(donor, ref):
+    for data in (donor, ref):
+        require(
+            len(data) == 512
+            and data[0] == 3
+            and data[2] == 7
+            and data[3] & 16
+            and data[12] == 103
+            and data[60:62] == bytes.fromhex("0352")
+            and data[92] & 64
+            and data[383] in (0, 1),
+            "Expected 850 nm 10G-SR LC with diagnostics and user page",
+        )
+        for start, end in [(0, 63), (64, 95), (256, 351)]:
+            require(sum(data[start:end]) % 256 == data[end], "Invalid optical checksum")
+    require(
+        donor[20:36].startswith(b"CISCO")
+        and donor[448:464].strip() == b"SFP-10G-SR"
+        and donor[37:40] == ref[37:40],
+        "Expected matching OUI and Cisco SR donor",
+    )
+    require(donor[68:84] != ref[68:84], "Same serial on source and target")
+    result = bytearray(ref)
+    for a, b in OPTICAL_FIELDS:
+        result[a:b] = donor[a:b]
+    result[63] = sum(result[:63]) % 256
+    return bytes(result)
+
+
+def optical(args):
+    require(args.serial is None, "Optical mode preserves the target serial")
+    path = pathlib.Path(args.source)
+    donor = path.read_bytes() if path.is_file() else snapshot(args.source)
+    if not path.is_file():
+        require(stable(snapshot(args.source)) == stable(donor), "Donor changed")
+    if args.save_source:
+        save(args.save_source, donor)
+    if not (args.target or args.input):
+        require(args.save_source and not args.output, "Specify --target or --input")
+        return
+    ref = args.input.read_bytes() if args.input else snapshot(args.target)
+    target = optical_image(donor, ref)
+    for label, data in [("Donor", donor), ("Destination", ref), ("Planned", target)]:
+        print(label, data[20:36], data[40:56], data[68:84], data[448:464])
+    if args.output:
+        save(args.output, target)
+    print(sum(x != y for x, y in zip(ref, target)), "changed bytes")
+    if ref == target or args.write is None:
+        return
+    require(
+        args.write
+        and args.write.isascii()
+        and args.write.encode() == ref[68:84].rstrip(b" " + bytes(1)),
+        "Current serial mismatch",
+    )
+    flash(args.target, ref, target, vendor_password=args.vendor_password)
 
 
 def validate(data, label):
@@ -104,7 +180,7 @@ def save(path, data):
 
 
 def program(ref, target, change, check):
-    order = [i for i in range(256) if i not in (63, 95)] + [63, 95]
+    order = [i for i in range(len(ref)) if i not in (63, 95)] + [63, 95]
     done = []
     try:
         for i in order:
@@ -132,8 +208,52 @@ def program(ref, target, change, check):
         ) from error
 
 
-def flash(name, ref, target):
+def prompt_password():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            value = getpass.getpass("Vendor password (8 hex digits in wire order): ")
+        except (getpass.GetPassWarning, EOFError, OSError):
+            raise RuntimeError("Secure terminal required") from None
+    require(re.fullmatch(r"[0-9A-Fa-f]{8}", value), "Expected exactly 8 hex digits")
+    return bytearray.fromhex(value)
+
+
+def authenticate(key, start, send, stop):
+    # Only for modules whose vendor specifies one four-byte A2 transaction.
+    try:
+        try:
+            start()
+            send(0xA2)
+            send(123)
+            for value in key:
+                send(value)
+        finally:
+            stop()
+    except (RuntimeError, OSError):
+        raise RuntimeError("Vendor password transfer failed") from None
+    finally:
+        key[:] = bytes(len(key))
+    time.sleep(0.035)
+
+
+def flash(name, ref, target, *, vendor_password=False):
     import fcntl
+
+    optics = len(ref) == 512
+    require(optics or not vendor_password, "Password requires optical mode")
+    require(len(ref) == len(target) and len(ref) in (256, 512), "Image size mismatch")
+    if optics:
+        require(
+            all(
+                i in OPTICAL_ALLOWED or a == b
+                for i, (a, b) in enumerate(zip(ref, target))
+            ),
+            "Protected field change",
+        )
+
+    def matches(img):
+        return stable(snapshot(name)) == stable(img) if optics else dump(name) == img
 
     port = interface(name)
     p = (port / "device").resolve()
@@ -157,15 +277,13 @@ def flash(name, ref, target):
     )
     with open(f"/run/lock/dac-{p.name}.lock", "a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(
-            dump(name) == ref and (port / "device").resolve() == p, "Module changed"
-        )
+        require(matches(ref) and (port / "device").resolve() == p, "Module changed")
         folder = pathlib.Path(tempfile.mkdtemp(prefix="dac-repair-", dir="/root"))
         save(folder / "original.bin", ref)
         save(folder / "planned.bin", target)
         print("Backup directory", folder, flush=True)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        # Intel 82599 BAR0 I2CCTL. A0h only. Coordinate access via SWSM and GSSR.
+        # Intel 82599 BAR0 I2CCTL. A0h and selected A2h user bytes. Coordinate access via SWSM and GSSR.
         fd = os.open(p / "resource0", os.O_RDWR | os.O_SYNC)
         m = mmap.mmap(fd, 0x11000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
         os.close(fd)
@@ -206,16 +324,16 @@ def flash(name, ref, target):
             for i in reversed(range(8)):
                 bit((v >> i) & 1)
             if bit(1):
-                raise RuntimeError("no ACK " + hex(v))
+                raise RuntimeError("I2C byte not acknowledged")
 
         def read(offset, n):
             require(reg() == 15, "I2C bus not idle")
             try:
                 start()
-                send(160)
-                send(offset)
+                send(162 if offset >= 256 else 160)
+                send(offset % 256)
                 start()
-                send(161)
+                send(163 if offset >= 256 else 161)
                 out = bytearray()
                 for j in range(n):
                     v = 0
@@ -262,11 +380,14 @@ def flash(name, ref, target):
                 lock(False)
 
         def put(off, v):
+            require(
+                off in OPTICAL_ALLOWED if optics else 0 <= off < 256, "Protected offset"
+            )
             require(reg() == 15, "I2C bus not idle")
             try:
                 start()
-                send(160)
-                send(off)
+                send(162 if off >= 256 else 160)
+                send(off % 256)
                 send(v)
             finally:
                 stop()
@@ -288,18 +409,39 @@ def flash(name, ref, target):
         def check(img):
             time.sleep(0.1)
             require(
-                b"".join(fetch(i) for i in range(0, 256, 16)) == img,
+                all(
+                    fetch(i) == img[i : i + 16]
+                    for i in range(0, len(img), 16)
+                    if i not in (352, 368)
+                ),
                 "Direct read mismatch",
             )
-            require(dump(name) == img, "ethtool mismatch")
+            require(matches(img), "ethtool mismatch")
 
         try:
             check(ref)
+            if vendor_password:
+                key = prompt_password()
+                try:
+                    check(ref)
+                    lock(True)
+                    try:
+                        require(reg() == 15, "I2C bus not idle")
+                        authenticate(key, start, send, stop)
+                    finally:
+                        lock(False)
+                finally:
+                    key[:] = bytes(len(key))
+                check(ref)
             program(ref, target, change, check)
         finally:
             m.close()
-        print("Verified all 256 bytes", digest(target))
-        save(folder / "recoded.bin", target)
+        print("Verified static EEPROM data. Planned SHA256", digest(target))
+        result = snapshot(name) if optics else target
+        if vendor_password:
+            # Never persist a possible password echo from the session.
+            result = result[:379] + ref[379:383] + result[383:]
+        save(folder / "recoded.bin", result)
 
 
 def main():
@@ -324,9 +466,23 @@ def main():
         metavar="CURRENT_SERIAL",
         help="Program the live target only if its existing serial matches",
     )
+    parser.add_argument(
+        "--optical",
+        action="store_true",
+        help="Cisco 10G-SR profile, preserve target serial and diagnostics (512-byte dumps)",
+    )
+    parser.add_argument(
+        "--vendor-password",
+        action="store_true",
+        help="Prompt once for a vendor-confirmed A2 bytes 123-126 password (optical writes only)",
+    )
     args = parser.parse_args()
+    if args.vendor_password and not (args.optical and args.target and args.write):
+        parser.error("--vendor-password requires --optical --target and --write")
     if args.write is not None and not args.target:
         parser.error("--write requires --target")
+    if args.optical:
+        return optical(args)
     if not args.serial and (
         args.target or args.input or args.output or args.serial is not None
     ):

@@ -19,6 +19,90 @@ def sample(serial):
 
 
 class RepairTests(unittest.TestCase):
+    def test_vendor_prompt(self):
+        import getpass
+
+        with patch("getpass.getpass", return_value="01aB02Cd"):
+            self.assertEqual(api["prompt_password"](), bytes.fromhex("01 ab 02 cd"))
+        for bad in ("", "1234567", "123456789", "1234567g"):
+            with (
+                patch("getpass.getpass", return_value=bad),
+                self.assertRaises(RuntimeError),
+            ):
+                api["prompt_password"]()
+        with (
+            patch("getpass.getpass", side_effect=getpass.GetPassWarning),
+            self.assertRaisesRegex(RuntimeError, "Secure terminal"),
+        ):
+            api["prompt_password"]()
+
+    def test_vendor_transfer(self):
+        events = []
+        key = bytearray(range(4))
+        api["authenticate"](
+            key,
+            lambda: events.append("start"),
+            events.append,
+            lambda: events.append("stop"),
+        )
+        self.assertEqual(events, ["start", 162, 123, 0, 1, 2, 3, "stop"])
+        self.assertEqual(key, bytes(4))
+
+    def test_vendor_failure_no_retry(self):
+        events = []
+        key = bytearray(range(4))
+
+        def send(value):
+            events.append(value)
+            if len(events) == 3:
+                raise RuntimeError("sensitive")
+
+        with self.assertRaisesRegex(RuntimeError, "^Vendor password transfer failed$"):
+            api["authenticate"](key, lambda: None, send, lambda: events.append("stop"))
+        self.assertEqual(events, [162, 123, 0, "stop"])
+        self.assertEqual(key, bytes(4))
+
+    def test_vendor_flag_requires_optical_write(self):
+        for extra in (
+            ["--optical", "--target", "nic6"],
+            ["--target", "nic6", "--write", "OLD"],
+            ["--optical", "--input", "old.bin"],
+        ):
+            with (
+                patch(
+                    "sys.argv",
+                    ["script", "--source", "nic7", "--vendor-password", *extra],
+                ),
+                patch("sys.stderr"),
+                self.assertRaises(SystemExit),
+            ):
+                api["main"]()
+
+    def test_optical_preservation(self):
+        def optic(sn):
+            data = bytearray(sample(sn)) + bytearray(256)
+            data[2], data[3], data[8], data[92] = 7, 16, 0, 104
+            data[60:62] = bytes.fromhex("0352")
+            data[256:351] = bytes([sn[0]]) * 95
+            for start, end in [(0, 63), (64, 95), (256, 351)]:
+                data[end] = sum(data[start:end]) % 256
+            return data
+
+        donor, original = optic(b"DONOR"), optic(b"TARGET")
+        donor[20:25] = b"CISCO"
+        donor[63] = sum(donor[:63]) % 256
+        donor[448:464] = b"SFP-10G-SR".ljust(16)
+        donor[504] = 255
+        result = api["optical_image"](donor, original)
+        self.assertEqual(result[64:96], original[64:96])
+        self.assertEqual(result[128:384], original[128:384])
+        self.assertEqual(result[480:], original[480:])
+        self.assertEqual(result[448:464], donor[448:464])
+        self.assertEqual(result[63], sum(result[:63]) % 256)
+        original[270] ^= 1
+        with self.assertRaises(RuntimeError):
+            api["optical_image"](donor, original)
+
     def test_serial_and_checksum(self):
         for serial in ("A", "1234567890123456"):
             self.assertEqual(

@@ -1,6 +1,6 @@
 # dac-recode
 
-Copy a known-good passive SFP+ direct-attach copper (DAC) cable end, assign a new serial number, and verify the result. The Python script can build images offline, read modules with Linux `ethtool`, or write through an Intel 82599 port.
+Copy a passive SFP+ direct-attach copper (DAC) cable profile with a new serial number, or apply a Cisco 10G-SR optical profile while preserving the target optic's serial and calibration. The Python script can build images offline, read modules with Linux `ethtool`, or write through an Intel 82599 port.
 
 ## Before you start
 
@@ -9,7 +9,7 @@ Copy a known-good passive SFP+ direct-attach copper (DAC) cable end, assign a ne
 - Match the physical cable model, length, speed and **end role**. The two ends may use different compatibility profiles. The script checks passive SFP identification, standard checksums, length and nominal rate. It cannot establish electrical compatibility.
 - The entire 256-byte A0 image is copied, including the donor's date and proprietary identifiers. Only the standard serial and checksums are rebuilt. Use a unique serial of 1–16 printable ASCII characters with no leading or trailing spaces.
 
-## Single-port workflow
+## Single-port DAC workflow
 
 Replace the interface and example serials below. Insert the known-good end and save it first.
 
@@ -32,6 +32,25 @@ sudo python3 dac-recode.py --source donor.bin --target enp4s0f1 --serial NEW-1 -
 With two ports, replace `donor.bin` with the donor interface name. Only the target uses the direct PCI programming path.
 
 The script saves original and planned images under `/root/dac-repair-*/`, writes changed bytes with checksums last, then checks all 256 bytes via I²C and ethtool. It attempts rollback on errors. Power loss, hardware failure or write protection can prevent recovery. Keep the backup and test switch recognition and link performance separately.
+
+## Experimental optical mode
+
+Use `--optical` for matching 850 nm LC 10G-SR modules with a Cisco SR donor, matching OUI, and 512-byte dumps. Omit `--serial`. The target retains its serial, date, reach, diagnostic settings, calibration and thresholds. Only A0 bytes 3–11, 20–35, 40–59, 63 and 96–127 and A2 user bytes 128–159 and 192–223 are eligible for changes. Proprietary donor IDs may be duplicated or fail validation with a different serial.
+
+```sh
+python3 dac-recode.py --optical --source donor.bin --input original.bin --output planned.bin
+sudo python3 dac-recode.py --optical --source enp4s0f1 --target enp4s0f0
+```
+
+The live command previews only. Adding `--write CURRENT_SERIAL` requests programming. Never flash the whole 512-byte file with a raw programmer. Live telemetry and control registers are included in the dump.
+
+**Hardware test** — One Blade Network BN-CKM-SP-SR revision 01 ignored unauthenticated writes. After password entry on an Intel X520, all 111 planned changes matched the Cisco-Avago SFBR-7702SDZ-CS5 donor profile. All three checksums passed, and the target serial, calibration and diagnostic thresholds were unchanged. Persistence after a power cycle, switch acceptance and link performance remain unverified.
+
+### Vendor-authorized optical writes
+
+Add `--vendor-password` to an optical `--target` command with `--write CURRENT_SERIAL` only for modules that support a single four-byte password transaction at A2 bytes 123–126 with access lasting through programming and rollback. Confirm the procedure for your module with its vendor. [SFF-8472 section 10.2](https://members.snia.org/document/dl/25916#page=51) leaves these locations vendor-specific.
+
+Enter eight hex digits in transmission order at the hidden terminal prompt. Never put the password on the command line. The script sends it once after backup and revalidation. Acknowledgment does not prove authorization. Data writes still require readback and use the same optical allowlist. The final dump uses pre-authentication values for the password field. Follow the vendor's instructions to end the session. There is no automatic relock.
 
 ## Offline use
 

@@ -90,6 +90,14 @@ sudo python3 dac-recode.py --restore /root/dac-repair-XXXX/original.bin --target
 
 Omit `--write` for a preview. Keep the port administratively down and the switch-side cable unplugged during recovery, so the driver's SFP polling does not contend for the I²C bus and interrupt the write.
 
+### Watching for modules
+
+`wait-module.py` polls one or more interfaces and exits on the first change — a module inserted, removed, or swapped for a different one. It fingerprints each port by serial, so a fast hot-swap that never reads empty between polls is still caught. It takes the interfaces to watch as arguments (default `nic6 nic7`) and prints one `CHANGED <iface> <present|empty>` line. Use it to drive repeated optical conversions: wait, read the inserted module, recode it, then re-run.
+
+```sh
+python3 wait-module.py nic6 nic7
+```
+
 ## Offline use
 
 ```sh

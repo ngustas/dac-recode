@@ -17,6 +17,7 @@ import argparse
 import ctypes
 import getpass
 import hashlib
+import json
 import mmap
 import os
 import pathlib
@@ -116,12 +117,7 @@ def optical(args):
     print(sum(x != y for x, y in zip(ref, target)), "changed bytes")
     if ref == target or args.write is None:
         return
-    require(
-        args.write
-        and args.write.isascii()
-        and args.write.encode() == ref[68:84].rstrip(b" " + bytes(1)),
-        "Current serial mismatch",
-    )
+    require(serial_confirmed(args.write, ref[68:84]), "Current serial mismatch")
     flash(args.target, ref, target, vendor_password=args.vendor_password)
 
 
@@ -235,6 +231,39 @@ def authenticate(key, start, send, stop):
     finally:
         key[:] = bytes(len(key))
     time.sleep(0.035)
+
+
+VENDOR_PASSWORDS = pathlib.Path(__file__).with_name("vendor-passwords.json")
+
+
+def module_password(pn):
+    # Stored four-byte A2 123-126 password for a target whose part number
+    # (A0 bytes 40-55) matches a listed module's "pn" in vendor-passwords.json.
+    # Returns bytes in wire order, or None when unmatched or the file is absent.
+    name = bytes(pn).rstrip(b" \x00").decode("ascii", "replace")
+    try:
+        catalog = json.loads(VENDOR_PASSWORDS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for entry in catalog.get("modules", []):
+        if entry.get("pn") == name and entry.get("password"):
+            value = entry["password"]
+            require(
+                re.fullmatch(r"[0-9A-Fa-f]{8}", value),
+                f"Invalid stored password for {name}",
+            )
+            return bytes.fromhex(value)
+    return None
+
+
+def serial_confirmed(write, current):
+    # current: live target bytes 68-84. "auto" confirms with the module's own
+    # serial; any other value must match it exactly.
+    if write == "auto":
+        return True
+    return bool(
+        write and write.isascii() and write.encode() == current.rstrip(b" \x00")
+    )
 
 
 def flash(name, ref, target, *, vendor_password=False):
@@ -418,10 +447,18 @@ def flash(name, ref, target, *, vendor_password=False):
             )
             require(matches(img), "ethtool mismatch")
 
+        used_password = False
         try:
             check(ref)
             if vendor_password:
                 key = prompt_password()
+            elif optics:
+                stored = module_password(ref[40:56])
+                key = bytearray(stored) if stored is not None else None
+            else:
+                key = None
+            if key is not None:
+                used_password = True
                 try:
                     check(ref)
                     lock(True)
@@ -438,7 +475,7 @@ def flash(name, ref, target, *, vendor_password=False):
             m.close()
         print("Verified static EEPROM data. Planned SHA256", digest(target))
         result = snapshot(name) if optics else target
-        if vendor_password:
+        if used_password:
             # Never persist a possible password echo from the session.
             result = result[:379] + ref[379:383] + result[383:]
         save(folder / "recoded.bin", result)
@@ -464,7 +501,8 @@ def main():
     parser.add_argument(
         "--write",
         metavar="CURRENT_SERIAL",
-        help="Program the live target only if its existing serial matches",
+        help="Program the live target: pass its current serial, or 'auto' to confirm "
+        "with the serial read from the module",
     )
     parser.add_argument(
         "--optical",
@@ -474,7 +512,8 @@ def main():
     parser.add_argument(
         "--vendor-password",
         action="store_true",
-        help="Prompt once for a vendor-confirmed A2 bytes 123-126 password (optical writes only)",
+        help="Force a manual A2 123-126 password prompt, overriding auto-detection "
+        "(optical writes only)",
     )
     args = parser.parse_args()
     if args.vendor_password and not (args.optical and args.target and args.write):
@@ -525,12 +564,7 @@ def main():
     if args.write is None:
         print("Preview only. No EEPROM write.")
         return
-    require(
-        args.write
-        and args.write.isascii()
-        and args.write.encode() == ref[68:84].rstrip(b" \0"),
-        "Current serial mismatch",
-    )
+    require(serial_confirmed(args.write, ref[68:84]), "Current serial mismatch")
     require(ref != donor, "Destination matches donor. Check the cable and port.")
     flash(args.target, ref, target)
 

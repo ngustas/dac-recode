@@ -48,11 +48,19 @@ The live command previews only. Adding `--write CURRENT_SERIAL` requests program
 
 ### Vendor-authorized optical writes
 
-Add `--vendor-password` to an optical `--target` command with `--write CURRENT_SERIAL` only for modules that support a single four-byte password transaction at A2 bytes 123–126 with access lasting through programming and rollback. Confirm the procedure for your module with its vendor. [SFF-8472 section 10.2](https://members.snia.org/document/dl/25916#page=51) leaves these locations vendor-specific.
+Some optical modules reject writes until a single four-byte password transaction at A2 bytes 123–126, with access lasting through programming and rollback. [SFF-8472 section 10.2](https://members.snia.org/document/dl/25916#page=51) leaves these locations vendor-specific; confirm the procedure for your module with its vendor.
 
-Observed and candidate four-byte values for specific modules are collected in [`vendor-passwords.json`](vendor-passwords.json), in `11223344` wire order. Treat them as unverified references for identifying a module's transaction, not as authorization; the script never reads this file and always prompts for the value.
+Known module passwords live in [`vendor-passwords.json`](vendor-passwords.json), in `11223344` wire order. On an optical `--write`, the script reads the live target's part number (A0 bytes 40–55); when it matches a module's `pn` there, it auto-sends that `password` with no flag or prompt. A `BN-CKM-SP-SR` target, for example, authenticates with `9BB03DFA` automatically. Root, the correct 82599 port, serial confirmation and readback are still required.
 
-Enter eight hex digits in transmission order at the hidden terminal prompt. Never put the password on the command line. The script sends it once after backup and revalidation. Acknowledgment does not prove authorization. Data writes still require readback and use the same optical allowlist. The final dump uses pre-authentication values for the password field. Follow the vendor's instructions to end the session. There is no automatic relock.
+Pass `--write auto` to confirm with the serial the module already carries (preserved, not changed) rather than typing it. A detected module then rewrites with no prompts at all:
+
+```sh
+sudo python3 dac-recode.py --optical --source cisco-donor.bin --target nic6 --write auto
+```
+
+Add `--vendor-password` to force a manual hidden prompt instead of auto-detection — for a module not listed, or to override the stored value. Enter eight hex digits in transmission order; never put the password on the command line.
+
+The script sends the password once after backup and revalidation. Acknowledgment does not prove authorization. Data writes still require readback and use the same optical allowlist. The final dump uses pre-authentication values for the password field. Follow the vendor's instructions to end the session. There is no automatic relock.
 
 ## Offline use
 

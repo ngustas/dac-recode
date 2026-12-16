@@ -62,6 +62,20 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(events, [162, 123, 0, "stop"])
         self.assertEqual(key, bytes(4))
 
+    def test_module_password(self):
+        self.assertEqual(
+            api["module_password"](b"BN-CKM-SP-SR".ljust(16)),
+            bytes.fromhex("9BB03DFA"),
+        )
+        self.assertIsNone(api["module_password"](b"SFBR-7702SDZ-CS5".ljust(16)))
+
+    def test_serial_confirmed(self):
+        current = b"ABC123".ljust(16)
+        self.assertTrue(api["serial_confirmed"]("auto", current))
+        self.assertTrue(api["serial_confirmed"]("ABC123", current))
+        self.assertFalse(api["serial_confirmed"]("WRONG", current))
+        self.assertFalse(api["serial_confirmed"](None, current))
+
     def test_vendor_flag_requires_optical_write(self):
         for extra in (
             ["--optical", "--target", "nic6"],

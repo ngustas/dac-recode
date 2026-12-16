@@ -76,6 +76,43 @@ class RepairTests(unittest.TestCase):
         self.assertFalse(api["serial_confirmed"]("WRONG", current))
         self.assertFalse(api["serial_confirmed"](None, current))
 
+    def test_swfw_semaphore(self):
+        swsm, gssr = api["SWSM"], api["GSSR"]
+
+        class Regs:
+            def __init__(self, sync=0, fw_gate=True):
+                self.r = {swsm: 0, gssr: sync}
+                self.fw_gate = fw_gate
+
+            def rd(self, off):
+                value = self.r[off]
+                if off == swsm:
+                    self.r[off] |= 1  # SMBI test-and-set on read
+                return value
+
+            def wr(self, off, value):
+                if off == swsm and not self.fw_gate:
+                    value &= ~2  # firmware refuses SWESMBI
+                self.r[off] = value
+
+        free = Regs()
+        api["swfw"](free.rd, free.wr, 4, True)
+        self.assertEqual(free.r[gssr], 4)
+        api["swfw"](free.rd, free.wr, 4, False)
+        self.assertEqual(free.r, {swsm: 0, gssr: 0})
+        stale = Regs(sync=0x80000004)
+        api["swfw"](stale.rd, stale.wr, 4, True, timeout=0.05)
+        self.assertEqual(stale.r[gssr], 0x80000004)
+        api["swfw"](stale.rd, stale.wr, 4, False)
+        self.assertEqual(stale.r[gssr], 0x80000000)
+        for regs, error in (
+            (Regs(sync=4 << 5), "I2C busy"),
+            (Regs(fw_gate=False), "firmware busy"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, error):
+                api["swfw"](regs.rd, regs.wr, 4, True, timeout=0.05)
+            self.assertFalse(regs.r[swsm] & 3)
+
     def test_restore_rejects_bad_image(self):
         import argparse
         import os

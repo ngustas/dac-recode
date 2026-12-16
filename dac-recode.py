@@ -267,6 +267,44 @@ def serial_confirmed(write, current):
     )
 
 
+SWSM, GSSR = 0x10140, 0x10160  # 82599 software semaphore and SW_FW_SYNC
+
+
+def swfw(rd, wr, mask, take, timeout=2.0):
+    # Take or release this port's SW_FW_SYNC PHY/I2C bit as ixgbe's
+    # acquire/release_swfw_sync do. Reading SWSM test-and-sets SMBI. A holder
+    # is waited out; a software bit still set after the timeout is stale (for
+    # example left by an interrupted write) and is reclaimed, as the kernel
+    # does. A firmware-held bit is never overridden.
+    deadline = time.monotonic() + timeout
+    while True:
+        expired = time.monotonic() >= deadline
+        for _ in range(200):
+            if not rd(SWSM) & 1:
+                break
+            time.sleep(0.0001)
+        else:
+            if expired:
+                raise RuntimeError("busy")
+            time.sleep(0.005)
+            continue
+        wr(SWSM, rd(SWSM) | 2)
+        try:
+            if rd(SWSM) & 2:
+                g = rd(GSSR)
+                held = take and g & (mask | mask << 5)
+                if not held or (expired and not g & mask << 5):
+                    wr(GSSR, g | mask if take else g & ~mask)
+                    return
+                if expired:
+                    raise RuntimeError("I2C busy")
+            elif expired:
+                raise RuntimeError("firmware busy")
+        finally:
+            wr(SWSM, rd(SWSM) & ~3)
+        time.sleep(0.005)
+
+
 def restore(args):
     # Recovery: write a known-good image to a live target without the profile
     # build, so a half-written module (invalid checksum) can be rewritten.
@@ -430,30 +468,7 @@ def flash(name, ref, target, *, vendor_password=False, auth_pn=None):
         mask = 4 if rd(8) & 4 else 2
 
         def lock(take):
-            # Acquire the SWSM gate, retrying while firmware or the ixgbe SFP
-            # watchdog transiently holds it, then take or release SW_FW_SYNC.
-            deadline = time.monotonic() + 2.0
-            while True:
-                for _ in range(200):
-                    if not rd(0x10140) & 1:
-                        break
-                    time.sleep(0.0001)
-                else:
-                    raise RuntimeError("busy")
-                wr(0x10140, rd(0x10140) | 2)
-                if rd(0x10140) & 2:
-                    break
-                wr(0x10140, rd(0x10140) & ~3)
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("firmware busy")
-                time.sleep(0.002)
-            try:
-                g = rd(0x10160)
-                if take and g & (mask | mask << 5):
-                    raise RuntimeError("I2C busy")
-                wr(0x10160, g | mask if take else g & ~mask)
-            finally:
-                wr(0x10140, rd(0x10140) & ~3)
+            swfw(rd, wr, mask, take)
 
         def fetch(i):
             lock(True)

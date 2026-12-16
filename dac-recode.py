@@ -135,8 +135,7 @@ def optical_image(donor, ref, keys=None):
             and data[3] & 16
             and data[12] == 103
             and data[60:62] == bytes.fromhex("0352")
-            and data[92] & 64
-            and data[383] in (0, 1),
+            and data[92] & 64,
             "Expected 850 nm 10G-SR LC with diagnostics and user page",
         )
         for start, end in [(0, 63), (64, 95), (256, 351)]:

@@ -1,0 +1,17 @@
+# Detect text, store LF, check out LF on every OS
+* text=auto eol=lf
+
+# Windows formats that need CRLF everywhere
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sln text eol=crlf
+
+# Pin LF where CRLF breaks execution
+*.sh       text eol=lf
+Dockerfile text eol=lf
+Makefile   text eol=lf
+
+# Never convert (UTF-16 or byte-exact)
+*.reg -text
+# Signed scripts: list paths explicitly, e.g.
+# scripts/signed/*.ps1 -text

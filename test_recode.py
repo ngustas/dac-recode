@@ -76,6 +76,33 @@ class RepairTests(unittest.TestCase):
         self.assertFalse(api["serial_confirmed"]("WRONG", current))
         self.assertFalse(api["serial_confirmed"](None, current))
 
+    def test_restore_rejects_bad_image(self):
+        import argparse
+        import os
+        import tempfile
+
+        paths = []
+
+        def args_for(data):
+            fd, p = tempfile.mkstemp(suffix=".bin")
+            os.write(fd, data)
+            os.close(fd)
+            paths.append(p)
+            return argparse.Namespace(
+                restore=Path(p), target="nicX", write=None, vendor_password=False
+            )
+
+        try:
+            with self.assertRaisesRegex(RuntimeError, "256 or 512"):
+                api["restore"](args_for(b"\x00" * 100))
+            bad = bytearray(512)
+            bad[63] = 1
+            with self.assertRaisesRegex(RuntimeError, "checksum"):
+                api["restore"](args_for(bytes(bad)))
+        finally:
+            for p in paths:
+                os.unlink(p)
+
     def test_vendor_flag_requires_optical_write(self):
         for extra in (
             ["--optical", "--target", "nic6"],

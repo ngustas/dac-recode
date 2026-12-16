@@ -62,6 +62,16 @@ Add `--vendor-password` to force a manual hidden prompt instead of auto-detectio
 
 The script sends the password once after backup and revalidation. Acknowledgment does not prove authorization. Data writes still require readback and use the same optical allowlist. The final dump uses pre-authentication values for the password field. Follow the vendor's instructions to end the session. There is no automatic relock.
 
+### Recovering a half-written module
+
+If a write is interrupted, the module is left with an invalid checksum and the normal commands refuse to read it (`Invalid optical checksum`). Each write saves the pre-write image under `/root/dac-repair-*/original.bin`. Restore it with `--restore`, which skips the profile build, rewrites only allowlisted fields with the checksum last, and re-authenticates from the image's own identity (so a scrambled part-number field still unlocks):
+
+```sh
+sudo python3 dac-recode.py --restore /root/dac-repair-XXXX/original.bin --target nic7 --write auto
+```
+
+Omit `--write` for a preview. Keep the port administratively down and the switch-side cable unplugged during recovery, so the driver's SFP polling does not contend for the I²C bus and interrupt the write.
+
 ## Offline use
 
 ```sh

@@ -11,6 +11,7 @@ serial and checksums are rebuilt. Never swap modules during a write.
   sudo python3 dac-recode.py --source donor.bin --target enp4s0f1 --serial NEW-1 --write OLD-1
   python3 dac-recode.py --optical --source enp4s0f1 --target enp4s0f0
   python3 dac-recode.py --source donor.bin --input old.bin --serial NEW-1 --output new.bin
+  sudo python3 dac-recode.py --restore original.bin --target enp4s0f1 --write auto
 """
 
 import argparse
@@ -266,7 +267,50 @@ def serial_confirmed(write, current):
     )
 
 
-def flash(name, ref, target, *, vendor_password=False):
+def restore(args):
+    # Recovery: write a known-good image to a live target without the profile
+    # build, so a half-written module (invalid checksum) can be rewritten.
+    require(args.target, "--restore requires a live --target")
+    image = args.restore.read_bytes()
+    require(len(image) in (256, 512), "Restore image must be 256 or 512 bytes")
+    spans = [(0, 63), (64, 95)] + ([(256, 351)] if len(image) == 512 else [])
+    for a, b in spans:
+        require(sum(image[a:b]) % 256 == image[b], "Restore image checksum invalid")
+    ref = snapshot(args.target)
+    require(len(ref) == len(image), "Module and image size differ")
+    optics = len(image) == 512
+    for label, data in (("Target", ref), ("Restore image", image)):
+        print(
+            label,
+            bytes(data[20:36]).strip(),
+            bytes(data[40:56]).strip(),
+            bytes(data[68:84]).strip(),
+        )
+    # Exclude volatile optical telemetry (bytes 352-382) from the comparison.
+    persistent = [
+        i
+        for i in range(len(image))
+        if ref[i] != image[i] and not (optics and 352 <= i < 383)
+    ]
+    print(len(persistent), "persistent bytes differ")
+    require(
+        not optics or all(i in OPTICAL_ALLOWED for i in persistent),
+        "Restore would change protected fields",
+    )
+    if args.write is None:
+        print("Preview only. No EEPROM write. Add --write auto to restore.")
+        return
+    require(serial_confirmed(args.write, ref[68:84]), "Current serial mismatch")
+    flash(
+        args.target,
+        ref,
+        image,
+        vendor_password=args.vendor_password,
+        auth_pn=image[40:56],
+    )
+
+
+def flash(name, ref, target, *, vendor_password=False, auth_pn=None):
     import fcntl
 
     optics = len(ref) == 512
@@ -384,16 +428,24 @@ def flash(name, ref, target, *, vendor_password=False):
         mask = 4 if rd(8) & 4 else 2
 
         def lock(take):
-            for _ in range(200):
-                if not rd(0x10140) & 1:
-                    break
-                time.sleep(0.0001)
-            else:
-                raise RuntimeError("busy")
-            try:
+            # Acquire the SWSM gate, retrying while firmware or the ixgbe SFP
+            # watchdog transiently holds it, then take or release SW_FW_SYNC.
+            deadline = time.monotonic() + 2.0
+            while True:
+                for _ in range(200):
+                    if not rd(0x10140) & 1:
+                        break
+                    time.sleep(0.0001)
+                else:
+                    raise RuntimeError("busy")
                 wr(0x10140, rd(0x10140) | 2)
-                if not rd(0x10140) & 2:
+                if rd(0x10140) & 2:
+                    break
+                wr(0x10140, rd(0x10140) & ~3)
+                if time.monotonic() >= deadline:
                     raise RuntimeError("firmware busy")
+                time.sleep(0.002)
+            try:
                 g = rd(0x10160)
                 if take and g & (mask | mask << 5):
                     raise RuntimeError("I2C busy")
@@ -453,7 +505,7 @@ def flash(name, ref, target, *, vendor_password=False):
             if vendor_password:
                 key = prompt_password()
             elif optics:
-                stored = module_password(ref[40:56])
+                stored = module_password(auth_pn if auth_pn is not None else ref[40:56])
                 key = bytearray(stored) if stored is not None else None
             else:
                 key = None
@@ -486,7 +538,8 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--source", required=True, help="Donor interface or 256-byte binary dump"
+        "--source",
+        help="Donor interface or 256-byte binary dump (required unless --restore)",
     )
     parser.add_argument(
         "--save-source", type=pathlib.Path, help="Save the donor before swapping cables"
@@ -505,6 +558,13 @@ def main():
         "with the serial read from the module",
     )
     parser.add_argument(
+        "--restore",
+        type=pathlib.Path,
+        metavar="IMAGE.bin",
+        help="Recovery: write a known-good 256/512-byte image to --target, bypassing "
+        "profile validation (allowlisted fields, checksums last, authenticated)",
+    )
+    parser.add_argument(
         "--optical",
         action="store_true",
         help="Cisco 10G-SR profile, preserve target serial and diagnostics (512-byte dumps)",
@@ -516,10 +576,20 @@ def main():
         "(optical writes only)",
     )
     args = parser.parse_args()
-    if args.vendor_password and not (args.optical and args.target and args.write):
-        parser.error("--vendor-password requires --optical --target and --write")
+    if args.vendor_password and not (
+        (args.optical or args.restore) and args.target and args.write
+    ):
+        parser.error(
+            "--vendor-password requires --optical/--restore, --target and --write"
+        )
     if args.write is not None and not args.target:
         parser.error("--write requires --target")
+    if args.restore:
+        if args.source or args.optical or args.serial or args.input or args.output:
+            parser.error("--restore uses only --target and --write")
+        return restore(args)
+    if not args.source:
+        parser.error("--source is required")
     if args.optical:
         return optical(args)
     if not args.serial and (

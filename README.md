@@ -50,6 +50,8 @@ The live command previews only. Adding `--write CURRENT_SERIAL` requests program
 
 Add `--vendor-password` to an optical `--target` command with `--write CURRENT_SERIAL` only for modules that support a single four-byte password transaction at A2 bytes 123–126 with access lasting through programming and rollback. Confirm the procedure for your module with its vendor. [SFF-8472 section 10.2](https://members.snia.org/document/dl/25916#page=51) leaves these locations vendor-specific.
 
+Observed and candidate four-byte values for specific modules are collected in [`vendor-passwords.json`](vendor-passwords.json), in `11223344` wire order. Treat them as unverified references for identifying a module's transaction, not as authorization; the script never reads this file and always prompts for the value.
+
 Enter eight hex digits in transmission order at the hidden terminal prompt. Never put the password on the command line. The script sends it once after backup and revalidation. Acknowledgment does not prove authorization. Data writes still require readback and use the same optical allowlist. The final dump uses pre-authentication values for the password field. Follow the vendor's instructions to end the session. There is no automatic relock.
 
 ## Offline use

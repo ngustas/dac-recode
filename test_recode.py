@@ -113,6 +113,49 @@ class RepairTests(unittest.TestCase):
                 api["swfw"](regs.rd, regs.wr, 4, True, timeout=0.05)
             self.assertFalse(regs.r[swsm] & 3)
 
+    def test_security_block(self):
+        import hashlib
+        import zlib
+
+        img = bytearray(512)
+        img[0x62] = 5
+        img[20:36] = b"CISCO-AVAGO".ljust(16)
+        img[68:84] = b"SERIAL-A".ljust(16)
+        keys = [None] * 64
+        keys[5] = bytes(range(16))
+        blk = api["security_block"](img, keys)
+        md5 = hashlib.md5(
+            bytes([5])
+            + bytes(img[20:36])
+            + bytes(img[68:84])
+            + bytes(b ^ 0xFF for b in keys[5])
+        ).digest()
+        body = bytes([0, 0, 5]) + md5 + bytes(9)
+        self.assertEqual(len(blk), 32)
+        self.assertEqual(
+            blk, body + (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "little")
+        )
+        self.assertRaises(RuntimeError, api["security_block"], img, [None] * 64)
+        img[0x62] = 64  # vendor id must be 0-63
+        self.assertRaises(RuntimeError, api["security_block"], img, keys)
+
+    def test_rebuilt_security_self_test(self):
+        donor = bytearray(512)
+        donor[0x62] = 7
+        donor[20:36] = b"CISCO-AVAGO".ljust(16)
+        donor[68:84] = b"DONOR-SN".ljust(16)
+        keys = [None] * 64
+        keys[7] = bytes(range(16, 32))
+        donor[96:128] = api["security_block"](donor, keys)  # genuine block
+        target = bytearray(donor)
+        target[68:84] = b"TARGET-SN".ljust(16)
+        out = api["rebuilt_security"](donor, target, keys)
+        self.assertEqual(out, api["security_block"](target, keys))
+        wrong = list(keys)
+        wrong[7] = bytes(16)
+        with self.assertRaisesRegex(RuntimeError, "self-test"):
+            api["rebuilt_security"](donor, target, wrong)
+
     def test_restore_rejects_bad_image(self):
         import argparse
         import os

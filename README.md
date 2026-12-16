@@ -62,6 +62,18 @@ Add `--vendor-password` to force a manual hidden prompt instead of auto-detectio
 
 The script sends the password once after backup and revalidation. Acknowledgment does not prove authorization. Data writes still require readback and use the same optical allowlist. The final dump uses pre-authentication values for the password field. Follow the vendor's instructions to end the session. There is no automatic relock.
 
+### Cisco identification block
+
+A genuine Cisco optic carries a 32-byte signature at A0 bytes 96–127 that binds the module's vendor id (byte 98), vendor name and serial to a per-vendor secret. A recoded module that keeps its own serial fails this check, which a Catalyst logs as `%GBIC_SECURITY_CRYPT-4-ID_MISMATCH` (severity 4, non-blocking).
+
+If a local `cisco-security-keys.json` sits next to the script, optical mode rebuilds this block for the target's own serial so the signature is valid. The file maps each `0`–`63` vendor id to its 16-byte key as 32 hex characters:
+
+```json
+{ "keys": { "6": "00112233445566778899aabbccddeeff" } }
+```
+
+The keys are proprietary and are not included here; the file is gitignored. Before rewriting any target the script reproduces the donor's own block byte for byte as a self-test and aborts if it cannot, so a wrong or missing key never writes a bad signature. Without the file the donor's block is copied verbatim and the mismatch warning remains.
+
 ### Recovering a half-written module
 
 If a write is interrupted, the module is left with an invalid checksum and the normal commands refuse to read it (`Invalid optical checksum`). Each write saves the pre-write image under `/root/dac-repair-*/original.bin`. Restore it with `--restore`, which skips the profile build, rewrites only allowlisted fields with the checksum last, and re-authenticates from the image's own identity (so a scrambled part-number field still unlocks):

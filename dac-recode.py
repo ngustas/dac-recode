@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import time
 import warnings
+import zlib
 
 
 def require(ok, msg):
@@ -69,7 +70,63 @@ def stable(image):
     return image[:352] + image[383:]
 
 
-def optical_image(donor, ref):
+# Optional local file of up to 64 vendor keys for the Cisco identification
+# block at A0 96-127. Proprietary: keep it out of the repo (see .gitignore).
+SECURITY_KEYS = pathlib.Path(__file__).with_name("cisco-security-keys.json")
+
+
+def load_security_keys():
+    # {"keys": {"<vendor id 0-63>": "<32 hex>"}}. Absent -> None, and the
+    # donor's block is copied verbatim (so a kept target serial mismatches).
+    try:
+        raw = json.loads(SECURITY_KEYS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    table = [None] * 64
+    for vid, value in raw.get("keys", {}).items():
+        i = int(vid)
+        require(
+            0 <= i < 64 and re.fullmatch(r"[0-9A-Fa-f]{32}", value or ""),
+            f"Bad security key entry {vid}",
+        )
+        table[i] = bytes.fromhex(value)
+    return table
+
+
+def security_block(image, keys):
+    # Rebuild the 32-byte A0 96-127 identification block for this image's own
+    # identity. MD5 over vendor id (0x62), vendor name (20-35), serial (68-83)
+    # and the bit-inverted per-vendor key, laid out as 00 00 <vid> <md5> then
+    # 9 zero bytes, with a zlib CRC-32 (little-endian) appended over those 28.
+    vid = image[0x62]
+    require(
+        vid < len(keys) and keys[vid] is not None,
+        f"No security key for vendor id {vid}",
+    )
+    key = keys[vid]
+    require(len(key) == 16, "Security key must be 16 bytes")
+    digest = hashlib.md5(
+        bytes([vid])
+        + bytes(image[20:36])
+        + bytes(image[68:84])
+        + bytes(b ^ 0xFF for b in key)
+    ).digest()
+    body = bytes([0, 0, vid]) + digest + bytes(9)
+    return body + (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def rebuilt_security(donor, target, keys):
+    # Only rebuild the target block once we can reproduce the genuine donor's
+    # own block exactly, which proves the key for this vendor id is correct.
+    if security_block(donor, keys) != bytes(donor[96:128]):
+        raise RuntimeError(
+            "Cisco security self-test failed: the donor's own identification "
+            "block did not reproduce (wrong key for its vendor id)"
+        )
+    return security_block(target, keys)
+
+
+def optical_image(donor, ref, keys=None):
     for data in (donor, ref):
         require(
             len(data) == 512
@@ -94,6 +151,8 @@ def optical_image(donor, ref):
     result = bytearray(ref)
     for a, b in OPTICAL_FIELDS:
         result[a:b] = donor[a:b]
+    if keys is not None:
+        result[96:128] = rebuilt_security(donor, result, keys)
     result[63] = sum(result[:63]) % 256
     return bytes(result)
 
@@ -110,7 +169,15 @@ def optical(args):
         require(args.save_source and not args.output, "Specify --target or --input")
         return
     ref = args.input.read_bytes() if args.input else snapshot(args.target)
-    target = optical_image(donor, ref)
+    keys = load_security_keys()
+    target = optical_image(donor, ref, keys)
+    if keys is None:
+        print(
+            "No cisco-security-keys.json: donor identification block copied as-is"
+            " (the GBIC id check will mismatch the preserved target serial)."
+        )
+    else:
+        print("Rebuilt the Cisco identification block for the target serial.")
     for label, data in [("Donor", donor), ("Destination", ref), ("Planned", target)]:
         print(label, data[20:36], data[40:56], data[68:84], data[448:464])
     if args.output:
